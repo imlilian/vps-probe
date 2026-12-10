@@ -116,10 +116,20 @@ function Estimate({ amount, currency }: { amount: number; currency: string }) {
 }
 
 /**
- * What the fleet costs a month, on the estimate's baseline and a step down from
- * it: the same money on the same machines, so the pair reads as one line rather
- * than as two figures competing for the card. Both sit inside a 32px line box, so
- * the supplement costs the tile no height.
+ * What the fleet costs a month: the other end of the estimate's line.
+ *
+ * It used to sit eight pixels behind the estimate, at the same 16px as the words
+ * around it -- `月付 $146` in one run, right after `$593` at 24px. Two amounts
+ * that close do not read as a pair: the eye takes them for one crowded number,
+ * and the step between them for a mistake rather than a rank.
+ *
+ * At the far edge the card's own width separates them, and the label drops to
+ * `text-2xs` so the run has a rank of its own: 24px estimate, 16px bill, 11px
+ * label. The amount keeps the size the node count's total has, because it is a
+ * figure on the row and not a footnote -- anything left to say about it belongs
+ * in the note under the row. The row aligns the pair on their baseline
+ * (`items-baseline`), the one alignment that does not depend on how tall the
+ * label's line box turns out.
  *
  * `月付` in front of the amount rather than `/月` behind it -- [Money]'s suffix
  * belongs to a price that carries its own period, and this one is a sum over
@@ -130,8 +140,13 @@ function Estimate({ amount, currency }: { amount: number; currency: string }) {
 function Monthly({ amount, currency, title }: { amount: number; currency: string; title: string }) {
   const { value } = moneyParts(amount, currency, 0)
   return (
-    <span className="ml-2 whitespace-nowrap text-base font-medium text-muted-foreground" title={title}>
-      月付 <Money mark={moneyMark(currency)} value={value} />
+    <span className="shrink-0 whitespace-nowrap" title={title}>
+      <span className="mr-1.5 text-2xs text-muted-foreground">月付</span>
+      <Money
+        mark={moneyMark(currency)}
+        value={value}
+        className="text-base font-medium text-foreground/75"
+      />
     </span>
   )
 }
@@ -267,8 +282,11 @@ export function Overview({ nodes }: { nodes: Node[] }) {
           </Note>
         }
       >
-        <Big>
-          {worth ? <Estimate amount={worth.usd} currency={VALUED_IN} /> : "—"}
+        {/* The estimate and the monthly bill at the two ends of one row: the
+            card's own width is what separates the two figures, and what is left
+            over reads as air rather than as a gap somebody forgot to close. */}
+        <div className="flex items-baseline justify-between gap-2">
+          <Big>{worth ? <Estimate amount={worth.usd} currency={VALUED_IN} /> : "—"}</Big>
           {spend && (
             // Beside the dash too, where there is nothing left to value: a plan
             // with a price and a cycle but no expiry date costs its month just
@@ -280,7 +298,7 @@ export function Overview({ nodes }: { nodes: Node[] }) {
               title={`${spend.counted} 台按计费周期折合每月，${spend.left} 台未计入；按 ${ratesAsOf()} 汇率折成美元`}
             />
           )}
-        </Big>
+        </div>
       </Tile>
     </div>
   )
