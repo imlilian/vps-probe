@@ -1023,6 +1023,31 @@ fn billing_error(currency: Option<&mut String>, cycle: Option<&mut String>) -> O
     None
 }
 
+/// The expiry as the one date it names, or the message saying it is not one.
+///
+/// Stored as typed, `2026-1-5` and `2026-01-05` are one day to the person who
+/// chose it and two different strings to every reader of the row -- and only the
+/// second parses, so the first would sit in the panel looking like an expiry
+/// while the digest, the renewal and `expires_in` all read the node as never
+/// expiring. Blank is no expiry, which is what the panel sends when the picker is
+/// cleared.
+fn expiry_date(text: &mut Option<String>) -> Option<&'static str> {
+    let typed = text.as_deref().map(str::trim).filter(|typed| !typed.is_empty()).map(str::to_owned);
+    let Some(typed) = typed else {
+        *text = None;
+        return None;
+    };
+    match typed.parse::<Date>() {
+        Ok(date) => {
+            *text = Some(date.to_string());
+            None
+        }
+        // Refused rather than kept, so a value nothing parses never becomes a row
+        // that reads as no expiry.
+        Err(_) => Some("到期日要按 2026-01-31 这样填，或者留空"),
+    }
+}
+
 /// Normalizes a patch, or names the first value that cannot be stored. The one
 /// check both the single and the batch write pass through, so the two accept
 /// exactly the same values.
@@ -1041,6 +1066,9 @@ fn patch_error(node: &mut NodePatch) -> Option<&'static str> {
         if text.chars().count() > MAX_PUBLIC_REMARK || text.chars().any(char::is_control) {
             return Some("公开备注最多 100 个字，不能含控制字符");
         }
+    }
+    if let Some(message) = node.expires_at.as_mut().and_then(expiry_date) {
+        return Some(message);
     }
     node_limits(node.traffic_reset_day, node.price, node.traffic_limit)
         .or_else(|| billing_error(node.currency.as_mut(), node.billing_cycle.as_mut()))
@@ -1218,6 +1246,7 @@ pub async fn create_node(
     }
     let Ok(Json(mut node)) = body else { return bad("节点数据格式不对") };
     if let Some(message) = name_error(&mut node.name)
+        .or_else(|| expiry_date(&mut node.expires_at))
         .or_else(|| node_limits(Some(node.traffic_reset_day), Some(node.price), Some(node.traffic_limit)))
         .or_else(|| group_error(&mut node.group))
         .or_else(|| billing_error(Some(&mut node.currency), Some(&mut node.billing_cycle)))
@@ -3897,6 +3926,8 @@ mod tests {
             json!({"name": "x", "billing_cycle": "0m"}),
             json!({"name": "x", "billing_cycle": "1201m"}),
             json!({"name": "x", "billing_cycle": "weekly"}),
+            json!({"name": "x", "expires_at": "2026-1-5"}),
+            json!({"name": "x", "expires_at": "明年"}),
             json!({"name": "名".repeat(MAX_NAME + 1)}),
         ] {
             let created = create_node(
@@ -3940,6 +3971,43 @@ mod tests {
             let stored = app.db.node(id).unwrap().unwrap();
             assert_eq!((stored.currency.as_str(), stored.billing_cycle.as_str()), (currency, cycle));
         }
+    }
+
+    /// An expiry is stored as the date it names, so what the row holds is exactly
+    /// what every reader of it parses. A string none of them can parse would
+    /// otherwise sit in the panel looking like an expiry while the digest, the
+    /// renewal and `expires_in` all read the node as never expiring.
+    #[tokio::test]
+    async fn an_expiry_is_stored_as_the_date_it_names() {
+        let app = std::sync::Arc::new(app());
+        let id = node(&app, "n", true);
+        let put = |expires_at: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                update_node(
+                    Admin,
+                    State(app),
+                    Path(id),
+                    Ok(Json(serde_json::from_value(json!({"expires_at": expires_at})).unwrap())),
+                )
+                .await
+            }
+        };
+        let stored = || app.db.node(id).unwrap().unwrap().expires_at;
+
+        // The picker's own spelling, with the spaces a text field can collect.
+        assert_eq!(put(json!(" 2026-01-15 ")).await.status(), StatusCode::OK);
+        assert_eq!(stored().as_deref(), Some("2026-01-15"));
+
+        // Refused where it is typed rather than stored to read as no expiry.
+        for bad in [json!("2026-1-5"), json!("明年")] {
+            assert_eq!(put(bad.clone()).await.status(), StatusCode::BAD_REQUEST, "{bad}");
+        }
+        assert_eq!(stored().as_deref(), Some("2026-01-15"), "a refusal changed nothing");
+
+        // Cleared is no expiry, not an empty string that nothing parses either.
+        assert_eq!(put(json!("")).await.status(), StatusCode::OK);
+        assert_eq!(stored(), None);
     }
 
     /// A stream outlives the request that opened it, so everything the handshake

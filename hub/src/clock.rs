@@ -11,8 +11,9 @@
 //!
 //! The time zone is the system's, so `TZ` and `/etc/localtime` decide, exactly as
 //! they did under chrono. Nothing here bundles a database (see `Cargo.toml`): a
-//! hub in a container that ships none reads UTC, which is the one thing chrono
-//! and jiff disagree on by default -- see [zone].
+//! hub in a container that ships none reads UTC, the fallback jiff's own
+//! documentation names for callers that would rather not carry `Etc/Unknown`
+//! -- see [zone].
 //!
 //! Every `now` in the hub goes through this module. That is not tidiness: a
 //! date is only answerable against the hub's clock, and a page or a test asking
@@ -35,13 +36,20 @@ pub fn millis() -> i64 {
 
 /// The operator's time zone, or UTC where the system names none.
 ///
-/// `ZonedDateTime::now()` and `TimeZone::system()` answer `Etc/Unknown` in that
-/// case, and that zone is not a clock: it carries no civil fields, so the hour a
-/// digest is due at, today's date and every traffic boundary would be missing.
-/// chrono fell back to UTC here, and a container without tzdata is exactly the
-/// deployment that hits it, so UTC is what this keeps. Read per call rather
-/// than cached, so a `TZ` changed under a running hub is picked up the way it
-/// was before.
+/// `ZonedDateTime::now()` answers `Etc/Unknown` in that case. That zone is still
+/// a clock -- every civil field it yields is UTC's, so the hour a digest is due
+/// at, today's date and the traffic boundaries all arrive -- but its name is a
+/// marker for "nobody set one" rather than a zone an operator would recognise,
+/// and jiff's own documentation recommends `try_system().unwrap_or(TimeZone::UTC)`
+/// for a caller that would rather not spread it around. chrono fell back to UTC
+/// here as well, and a container without tzdata is exactly the deployment that
+/// hits this, so UTC is what this keeps.
+///
+/// Read per call rather than cached, so a `TZ` changed under a running hub is
+/// picked up the way it was before. Where `/etc/localtime` is a symlink into the
+/// time zone database that costs a cached lookup; where it is a copy, as some
+/// container images ship it, jiff rereads the file every time -- the price of
+/// that freshness, and small against the work one report does.
 pub(crate) fn zone() -> TimeZone {
     TimeZone::try_system().unwrap_or(TimeZone::UTC)
 }

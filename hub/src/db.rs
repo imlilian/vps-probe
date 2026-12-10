@@ -3395,9 +3395,9 @@ mod tests {
         let now = crate::clock::stamp();
         let sample = serde_json::json!({"cpu": 1.0, "mem_used": 1, "swap_used": 1, "disk_used": 1,
             "net_rx": 1, "net_tx": 1, "tcp": 1, "udp": 1, "procs": 1});
-        // Every row strictly before `now`: `prune(0)` cuts at its own `Utc::now()`,
-        // and `ts < cutoff` would spare a row stamped in the same second the prune
-        // runs.
+        // Every row strictly before `now`: `prune(0)` cuts at its own
+        // `clock::stamp()`, and `ts < cutoff` would spare a row stamped in the
+        // same second the prune runs.
         for i in 1..=20_000 {
             db.insert_metric(id, now - i, &sample).unwrap();
         }

@@ -320,9 +320,14 @@ impl Message {
         out.push_str(&format!("Subject: {}\r\n", encode_header(&self.subject)));
         // Hub-local time with its offset, the clock `notify::clock` draws the same
         // way: a hub in a container commonly runs on UTC while its operator reads
-        // local time. Left out rather than sent empty if the clock cannot be
-        // rendered at all, which takes a date outside the format's range.
-        if let Ok(date) = jiff::fmt::rfc2822::to_string(&crate::clock::now()) {
+        // local time. A `TZ` naming an offset with seconds in it is the one clock
+        // RFC 2822 cannot spell, so that falls back to UTC, which always can: the
+        // header is required by the format and a receiver compares it against the
+        // instant it recorded, so it is worth more than the local spelling.
+        let date = jiff::fmt::rfc2822::to_string(&crate::clock::now()).or_else(|_| {
+            jiff::fmt::rfc2822::to_string(&jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::UTC))
+        });
+        if let Ok(date) = date {
             out.push_str(&format!("Date: {date}\r\n"));
         }
         out.push_str(&format!("Message-ID: {}\r\n", message_id(&self.from)));
@@ -799,6 +804,27 @@ mod tests {
         let body = payload.split("\r\n\r\n").nth(1).unwrap().replace("\r\n", "");
         let decoded = base64::engine::general_purpose::STANDARD.decode(body).unwrap();
         assert_eq!(String::from_utf8(decoded).unwrap(), message().body);
+    }
+
+    /// The `Date:` header is required by RFC 5322 and is the one line that carries
+    /// the hub's clock, so it is checked by shape: RFC 2822 spells a zone as a
+    /// numeric offset, and the instant it names has to read back as now.
+    #[test]
+    fn the_date_header_is_the_hubs_clock_with_an_offset() {
+        let payload = message().render();
+        let line = payload
+            .split("\r\n")
+            .find(|line| line.starts_with("Date: "))
+            .unwrap_or_else(|| panic!("a Date header is required: {payload}"));
+        let date = line.strip_prefix("Date: ").unwrap();
+        let at: jiff::ZonedDateTime = jiff::fmt::rfc2822::parse(date).expect("a date a receiver can read");
+        assert!((at.timestamp().as_second() - crate::clock::stamp()).abs() < 60, "{line} is not now");
+        // An offset with its sign and four digits, not an obsolete zone name, so a
+        // reader compares this against the instant the clock names.
+        let zone = date.rsplit(' ').next().unwrap();
+        assert_eq!(zone.len(), 5, "{line} does not end in an offset");
+        assert!(matches!(zone.as_bytes()[0], b'+' | b'-'), "{line}");
+        assert!(zone[1..].bytes().all(|b| b.is_ascii_digit()), "{line}");
     }
 
     /// `AUTH PLAIN` in one round trip, which is what a relay that advertises it
