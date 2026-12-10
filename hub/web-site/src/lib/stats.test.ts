@@ -2,7 +2,7 @@
 import assert from "node:assert/strict"
 
 import type { Metrics, Node } from "./api.ts"
-import { busiest, deployed, due, fleet, live, residual, serving, today } from "./stats.ts"
+import { busiest, deployed, due, fleet, live, monthly, residual, serving, today } from "./stats.ts"
 
 const metrics = (cpu: number, rx = 0, tx = 0): Metrics => ({
   uptime: 100, cpu, load: [0, 0, 0],
@@ -104,6 +104,38 @@ assert.deepEqual(
   { usd: 4.44, counted: 1, left: 1 },
 )
 console.log("an unpriced currency is counted, not guessed")
+
+// What the fleet costs a month, read from the other end of the same rate: a
+// monthly plan costs its whole price. Halfway through the cycle 14.79 of it is
+// left, not 15 -- a month is 30.42 days here, the same average [cycleDays] uses
+// everywhere else, so the two figures are one rate and not two.
+const monthlyPlan = node({ price: 30, currency: "USD", expires_in: 15 })
+assert.equal(monthly([monthlyPlan])?.usd, 30)
+assert.equal(residual([monthlyPlan])?.usd, 14.79)
+// A cycle is divided by its own months, so the two figures cannot disagree: a
+// year at 365 costs 30.42 a month, and the same plan bought for three years at
+// 90 costs 2.50.
+assert.equal(monthly([node({ price: 365, currency: "USD", billing_cycle: "yearly" })])?.usd, 30.42)
+assert.equal(monthly([node({ price: 90, currency: "USD", billing_cycle: "36m" })])?.usd, 2.5)
+console.log("a month of a plan is its price apart by the months it was bought for")
+
+// Plenty of plans are priced and cycled but never dated: `residual` has nothing
+// to prorate and drops them, while they are still a bill every month.
+assert.equal(residual([node({ price: 30, currency: "USD" })]), null)
+assert.equal(monthly([node({ price: 30, currency: "USD" })])?.usd, 30)
+console.log("an undated plan costs its month even though it is worth nothing yet")
+
+// The same exclusions as the estimate: a one-off purchase has no month to be
+// billed in, an unpriced machine is not a bill, and an unplaceable currency is
+// counted rather than converted at a guess.
+assert.equal(monthly([node({ price: 100, billing_cycle: "once" })]), null)
+assert.equal(monthly([node({ price: 0 })]), null)
+assert.equal(monthly([]), null)
+assert.deepEqual(
+  monthly([node({ price: 30, currency: "USD" }), node({ price: 30, currency: "XYZ" })]),
+  { usd: 30, counted: 1, left: 1 },
+)
+console.log("the monthly figure excludes what the estimate excludes")
 
 // A plan expiring on the boundary is inside the window; one day later is not.
 assert.deepEqual(due([node({ expires_in: 30 }), node({ expires_in: 31 }), node({ expires_in: -3 }),

@@ -9,7 +9,7 @@ import { Money } from "@/components/Money"
 import type { Node } from "@/lib/api"
 import { bytes, moneyMark, moneyParts, rate, splitUnit } from "@/lib/format"
 import { ratesAsOf } from "@/lib/rates"
-import { busiest, due, fleet, live, residual, today, type Due } from "@/lib/stats"
+import { busiest, due, fleet, live, monthly, residual, today, type Due } from "@/lib/stats"
 import { cn } from "@/lib/utils"
 
 /** Every figure on this row is drawn in it: see lib/rates.ts. */
@@ -112,10 +112,27 @@ function Note({ children, tone, title }: { children: ReactNode; tone?: string; t
  */
 function Estimate({ amount, currency }: { amount: number; currency: string }) {
   const { value } = moneyParts(amount, currency, 0)
+  return <Money mark={moneyMark(currency)} value={value} />
+}
+
+/**
+ * What the fleet costs a month, on the estimate's baseline and a step down from
+ * it: the same money on the same machines, so the pair reads as one line rather
+ * than as two figures competing for the card. Both sit inside a 32px line box, so
+ * the supplement costs the tile no height.
+ *
+ * `月付` in front of the amount rather than `/月` behind it -- [Money]'s suffix
+ * belongs to a price that carries its own period, and this one is a sum over
+ * plans billed every which way. The title is the number's provenance: a figure
+ * made of a rate table and other people's billing cycles is an estimate, and one
+ * hover should say so without spending a line of the card.
+ */
+function Monthly({ amount, currency, title }: { amount: number; currency: string; title: string }) {
+  const { value } = moneyParts(amount, currency, 0)
   return (
-    <Big>
-      <Money mark={moneyMark(currency)} value={value} />
-    </Big>
+    <span className="ml-2 whitespace-nowrap text-base font-medium text-muted-foreground" title={title}>
+      月付 <Money mark={moneyMark(currency)} value={value} />
+    </span>
   )
 }
 
@@ -179,6 +196,7 @@ export function Overview({ nodes }: { nodes: Node[] }) {
   const day = today(nodes)
   const now = live(nodes)
   const worth = residual(nodes)
+  const spend = monthly(nodes)
   const ending = expiry(due(nodes))
 
   return (
@@ -249,7 +267,20 @@ export function Overview({ nodes }: { nodes: Node[] }) {
           </Note>
         }
       >
-        {worth ? <Estimate amount={worth.usd} currency={VALUED_IN} /> : <Big>—</Big>}
+        <Big>
+          {worth ? <Estimate amount={worth.usd} currency={VALUED_IN} /> : "—"}
+          {spend && (
+            // Beside the dash too, where there is nothing left to value: a plan
+            // with a price and a cycle but no expiry date costs its month just
+            // the same, and hiding that behind an empty estimate would understate
+            // the bill by whatever it is.
+            <Monthly
+              amount={spend.usd}
+              currency={VALUED_IN}
+              title={`${spend.counted} 台按计费周期折合每月，${spend.left} 台未计入；按 ${ratesAsOf()} 汇率折成美元`}
+            />
+          )}
+        </Big>
       </Tile>
     </div>
   )

@@ -479,6 +479,19 @@ try {
   // The estimate is drawn in dollars whatever the machines are billed in, and
   // the dollar is drawn as `$`, the way the yuan is drawn as `¥`.
   assert.match(overview, /text-muted-foreground">\$<\/span>/)
+  // What the fleet costs a month rides on the estimate's own line, a step down
+  // from it: inside the 32px box, so the supplement costs the tile no height and
+  // the row stays five cards. The word is in front of the amount, since the plans
+  // behind it are billed every which way and the figure is a sum of theirs.
+  assert.match(
+    overview,
+    /text-2xl font-bold leading-8 tracking-tight">(?:(?!<\/div>)[\s\S])*台按计费周期折合每月[^"]*">月付 <span class="tnum inline-flex/,
+    "the monthly bill is a supplement on the estimate's line",
+  )
+  // And it is set smaller than the estimate it supplements, at the size the node
+  // count's total uses -- not at the size the five labels are set in.
+  assert.equal(overview.match(/text-base font-medium text-muted-foreground/g)?.length, 2,
+    "one total beside the node count, one monthly bill beside the estimate")
   // One height for every tile, whatever it holds: the box is what gives the
   // figure its air, and a traffic card with no note must not be shorter.
   assert.equal(overview.match(/min-h-29/g)?.length, 5)

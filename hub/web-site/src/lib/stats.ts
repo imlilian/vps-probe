@@ -9,7 +9,7 @@
  * value, which no hub field carries.
  */
 import type { Node } from "./api.ts"
-import { cycleDays, daysUntil } from "./format.ts"
+import { cycleDays, cycleMonths, daysUntil } from "./format.ts"
 import { toUSD } from "./rates.ts"
 
 /**
@@ -190,5 +190,51 @@ export function residual(nodes: Node[]): Residual | null {
   if (!counted) return null
   // Rounded once, at the end: the tail of a converted sum is float noise, and
   // what is drawn is a whole dollar anyway.
+  return { usd: Math.round(usd * 100) / 100, counted, left }
+}
+
+export type Monthly = {
+  /** What the running plans cost each month, in US dollars. */
+  usd: number
+  /** Nodes this figure is made of. */
+  counted: number
+  /** Nodes left out: no price, a one-off purchase, or no rate. */
+  left: number
+}
+
+/**
+ * What the fleet costs a month: one month's price per plan, added up. The other
+ * end of [residual] -- that one says what is left of the prepaid time, this one
+ * what the time is bought at -- and the card reads the pair as "worth this,
+ * costs that".
+ *
+ * A plan is divided by the months it was bought for, so an annual plan at 365 is
+ * 30.42 a month and a triennial at 90 is 2.50. Divided by months and not by
+ * [cycleDays] over thirty: the two are the same rate (a cycle's days are its
+ * months by `365/12`), so a monthly figure can never disagree with the residual
+ * it sits beside.
+ *
+ * An expiry date is not needed here. A plan with a price and a cycle costs its
+ * month whether or not anyone has typed the day it lapses, which is the one way
+ * this figure is made of more machines than [residual] is. Nothing else differs:
+ * a one-off purchase has no month, a currency the table cannot place is left out
+ * and counted rather than converted at a guess, and the sum is converted and
+ * rounded once at the end.
+ */
+export function monthly(nodes: Node[]): Monthly | null {
+  let usd = 0
+  let counted = 0
+  let left = 0
+  for (const node of nodes) {
+    const months = node.price > 0 ? cycleMonths(node.billing_cycle) : null
+    const converted = months === null ? null : toUSD(node.price / months, node.currency)
+    if (converted === null) {
+      left++
+      continue
+    }
+    usd += converted
+    counted++
+  }
+  if (!counted) return null
   return { usd: Math.round(usd * 100) / 100, counted, left }
 }
