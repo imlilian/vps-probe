@@ -1,6 +1,6 @@
 [package]
 name = "probe-hub"
-version = "1.2.3"
+version = "1.2.4"
 edition = "2021"
 # jiff 1 is edition 2024, which is rustc 1.85: naming the floor here makes an
 # older toolchain fail at resolution with a sentence rather than somewhere
