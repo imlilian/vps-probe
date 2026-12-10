@@ -13,7 +13,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
-use chrono::{DateTime, Local};
+use jiff::ZonedDateTime;
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
@@ -54,19 +54,19 @@ static SESSION: AtomicU64 = AtomicU64::new(0);
 
 /// When the hub received a frame, read from both clocks at once: the wall clock
 /// for stamps and calendar dates, the monotonic one for durations.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Arrival {
     pub tick: Instant,
-    pub at: DateTime<Local>,
+    pub at: ZonedDateTime,
 }
 
 impl Arrival {
     pub fn now() -> Self {
-        Self { tick: Instant::now(), at: Local::now() }
+        Self { tick: Instant::now(), at: crate::clock::now() }
     }
 
     fn minute(&self) -> i64 {
-        self.at.timestamp().div_euclid(60)
+        self.at.timestamp().as_second().div_euclid(60)
     }
 }
 
@@ -600,7 +600,7 @@ fn dispatch(
             // the flag meant and what a handshake on the first SYN reads as.
             let retx = rpc.params.get("retx").and_then(|v| v.as_bool()).unwrap_or(false);
             if let (true, Some(latency)) = (task_id > 0, latency) {
-                session.results.push((task_id, arrival.at.timestamp(), latency, i64::from(retx)));
+                session.results.push((task_id, arrival.at.timestamp().as_second(), latency, i64::from(retx)));
             }
         }
         other => debug!("node {node_id} sent unknown method {other}"),
@@ -917,7 +917,7 @@ impl Reading {
 /// while another node's booking waits on the database. Per-node locks if a slow
 /// query ever holds reports up behind one.
 fn file(app: &App, node_id: i64, reading: Reading) -> Result<()> {
-    let book = |r: &Reading| app.db.accumulate(node_id, &r.epoch, r.counters, r.arrival.at, r.booted);
+    let book = |r: &Reading| app.db.accumulate(node_id, &r.epoch, r.counters, r.arrival.at.clone(), r.booted);
     let mut held = app.readings.lock().unwrap_or_else(|e| e.into_inner());
     // Whether the held reading, then this one, is booked.
     let (book_last, book_this) = match held.get(&node_id) {
@@ -942,7 +942,13 @@ fn file(app: &App, node_id: i64, reading: Reading) -> Result<()> {
 pub fn book_held(app: &App, node: Option<i64>) {
     let mut held = app.readings.lock().unwrap_or_else(|e| e.into_inner());
     for (id, reading) in held.iter_mut().filter(|(id, r)| !r.booked && node.is_none_or(|n| n == **id)) {
-        match app.db.accumulate(*id, &reading.epoch, reading.counters, reading.arrival.at, reading.booted) {
+        match app.db.accumulate(
+            *id,
+            &reading.epoch,
+            reading.counters,
+            reading.arrival.at.clone(),
+            reading.booted,
+        ) {
             Ok(_) => reading.booked = true,
             Err(e) => warn!("node {id}: booking its last reading failed: {e:#}"),
         }
@@ -980,8 +986,8 @@ fn report(app: &App, node_id: i64, metrics: serde_json::Value, arrival: Arrival)
             // The agent reports 0 where /proc/uptime cannot be read, which is
             // no boot time: taken as one, every epoch change would book.
             let uptime = metrics.get("uptime").and_then(|v| v.as_i64()).filter(|up| *up > 0);
-            let booted = uptime.map(|up| arrival.at.timestamp() - up);
-            Reading { epoch: epoch.to_owned(), counters, arrival, booted, booked: false }
+            let booted = uptime.map(|up| arrival.at.timestamp().as_second() - up);
+            Reading { epoch: epoch.to_owned(), counters, arrival: arrival.clone(), booted, booked: false }
         });
     let span = reading.as_ref().map(|r| (r.epoch.clone(), r.counters));
     if let Some(reading) = reading {
@@ -1005,7 +1011,7 @@ fn report(app: &App, node_id: i64, metrics: serde_json::Value, arrival: Arrival)
     // mid-session would otherwise drop the panel back to the spacing estimate,
     // and the last statement was right.
     entry.stated_interval = stated_interval(&metrics).or(entry.stated_interval);
-    entry.last_seen = arrival.at.timestamp();
+    entry.last_seen = arrival.at.timestamp().as_second();
     entry.reports = Some(match entry.reports {
         Some((first, _, n)) => (first, arrival.tick, n + 1),
         None => (arrival.tick, arrival.tick, 0),
@@ -1048,7 +1054,7 @@ fn report(app: &App, node_id: i64, metrics: serde_json::Value, arrival: Arrival)
     // "Offline since" is read from this column, so a session ending before its
     // first minute boundary must still leave a mark.
     if row.is_some() || first {
-        app.db.touch_seen(node_id, arrival.at.timestamp(), &metrics)?;
+        app.db.touch_seen(node_id, arrival.at.timestamp().as_second(), &metrics)?;
     }
     Ok(())
 }
@@ -1084,8 +1090,6 @@ pub fn push_ping_tasks(app: &App, only: Option<i64>) {
 
 #[cfg(test)]
 mod tests {
-    use chrono::TimeZone;
-
     use super::*;
     use crate::db::{Node, PingTask, Span};
 
@@ -1132,10 +1136,12 @@ mod tests {
     fn at_ms(ms: u64) -> Arrival {
         static START: OnceLock<Instant> = OnceLock::new();
         let start = *START.get_or_init(Instant::now);
-        let base = Local.with_ymd_and_hms(2026, 1, 31, 23, 58, 0).unwrap();
+        let base = crate::clock::zone()
+            .to_zoned_datetime(jiff::civil::DateTime::new(2026, 1, 31, 23, 58, 0, 0).unwrap())
+            .unwrap();
         Arrival {
             tick: start + Duration::from_millis(ms),
-            at: base + chrono::Duration::milliseconds(ms as i64),
+            at: base.checked_add(jiff::Span::new().milliseconds(ms as i64)).unwrap(),
         }
     }
 
@@ -1372,7 +1378,7 @@ mod tests {
         assert_eq!(rows[0]["ts"], at(60).minute() * 60, "stamped on the minute, not on the report");
         assert_eq!(
             app.db.node(id).unwrap().unwrap().last_seen,
-            at(60).at.timestamp(),
+            at(60).at.timestamp().as_second(),
             "last_seen is written too"
         );
     }
@@ -1543,10 +1549,16 @@ mod tests {
             file(
                 &app,
                 held,
-                Reading { epoch: epoch.into(), counters: (rx, tx), arrival, booted: None, booked: false },
+                Reading {
+                    epoch: epoch.into(),
+                    counters: (rx, tx),
+                    arrival: arrival.clone(),
+                    booted: None,
+                    booked: false,
+                },
             )
             .unwrap();
-            app.db.accumulate(every, epoch, (rx, tx), arrival.at, None).unwrap();
+            app.db.accumulate(every, epoch, (rx, tx), arrival.at.clone(), None).unwrap();
         }
         book_held(&app, Some(held));
 
@@ -1573,7 +1585,7 @@ mod tests {
         close(&app, id, Some(&agent), &mut session);
         assert_eq!(total_rx(&app, id), 3_000, "the held reading is booked");
         assert_eq!(results(&app, id), vec![(task, 42)], "the gathered results are filed");
-        assert_eq!(app.db.node(id).unwrap().unwrap().last_seen, at(10).at.timestamp());
+        assert_eq!(app.db.node(id).unwrap().unwrap().last_seen, at(10).at.timestamp().as_second());
     }
 
     /// A reconnect replacing a half-open session leaves that session's probe

@@ -19,7 +19,6 @@ use axum::extract::{ConnectInfo, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::Json;
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
@@ -232,7 +231,7 @@ pub fn issued_at(expires_at: i64) -> i64 {
 /// see `App::secure_cookies`.
 pub fn issue_session(app: &App, headers: &HeaderMap) -> Result<String> {
     let token = random_token();
-    app.db.create_session(&sha256(&token), Utc::now().timestamp() + SESSION_DAYS * 86_400)?;
+    app.db.create_session(&sha256(&token), crate::clock::stamp() + SESSION_DAYS * 86_400)?;
     Ok(set_cookie(COOKIE, &token, SESSION_DAYS * 86_400, app.secure_cookies(headers)))
 }
 
@@ -1637,7 +1636,7 @@ mod tests {
         let token = cookie.split(';').next().unwrap().split_once('=').unwrap().1;
         assert!(app.db.session_valid(&sha256(token)));
         let issued = issued_at(app.db.sessions().unwrap()[0].1);
-        assert!((Utc::now().timestamp() - issued).abs() < 60, "valid for {SESSION_DAYS} days from now");
+        assert!((crate::clock::stamp() - issued).abs() < 60, "valid for {SESSION_DAYS} days from now");
 
         let mut signed_in = HeaderMap::new();
         signed_in.insert(header::COOKIE, format!("{COOKIE}={token}").parse().unwrap());

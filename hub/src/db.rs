@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::ZonedDateTime;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::RuntimeFlavor;
@@ -1271,7 +1272,7 @@ impl Db {
                 n.traffic_limit,
                 n.traffic_mode,
                 n.traffic_reset_day,
-                Utc::now().timestamp(),
+                crate::clock::stamp(),
                 n.group,
                 id
             ],
@@ -1536,7 +1537,7 @@ impl Db {
         ) else {
             return HashMap::new();
         };
-        let today = Local::now().date_naive();
+        let today = crate::clock::today();
         let day = today.to_string();
         let rows = stmt.query_map([], |r| {
             // Zero rather than absent: a theme drawing a meter requires a
@@ -1613,7 +1614,7 @@ impl Db {
         node_id: i64,
         boot_id: &str,
         (rx, tx): (i64, i64),
-        at: DateTime<Local>,
+        at: ZonedDateTime,
         booted: Option<i64>,
     ) -> Result<Traffic> {
         let conn = self.conn();
@@ -1723,13 +1724,9 @@ impl Db {
         // still takes effect. A stamp later than today came from a clock since
         // stepped back and is not honoured: it would hold both counters in that
         // period, which the read side answers as zero, until the date caught up.
-        let (date, today) = (at.date_naive(), Local::now().date_naive());
+        let (date, today) = (at.date(), crate::clock::today());
         let dated = |stored: &str| {
-            stored
-                .parse::<NaiveDate>()
-                .ok()
-                .filter(|stamp| *stamp <= today)
-                .map_or(date, |stamp| stamp.max(date))
+            stored.parse::<Date>().ok().filter(|stamp| *stamp <= today).map_or(date, |stamp| stamp.max(date))
         };
         let period = period_start(dated(&month_start), reset_day).to_string();
         if month_start != period {
@@ -1771,7 +1768,7 @@ impl Db {
         else {
             return Ok(false);
         };
-        let period = period_start(Local::now().date_naive(), reset_day).to_string();
+        let period = period_start(crate::clock::today(), reset_day).to_string();
         conn.execute(
             "UPDATE traffic SET total_rx=COALESCE(?2,total_rx), total_tx=COALESCE(?3,total_tx),
                  month_rx=COALESCE(?4,CASE WHEN month_start=?6 THEN month_rx ELSE 0 END),
@@ -2051,7 +2048,7 @@ impl Db {
     /// The watermark is read with each statement: a restore can replace it,
     /// and the minute rows it guards, between two of them.
     pub fn prune(&self, keep_days: i64) -> Result<usize> {
-        let now = Utc::now().timestamp();
+        let now = crate::clock::stamp();
         let nodes: Vec<i64> = self
             .conn()
             .prepare_cached("SELECT id FROM node")?
@@ -2564,7 +2561,7 @@ impl Db {
             "oldest": oldest,
             // What the panel shows, counted on the hub's clock: from the browser's,
             // a clock eight hours off would shift the span by up to a day.
-            "oldest_ago": oldest.map(|t| (Utc::now().timestamp() - t).max(0)),
+            "oldest_ago": oldest.map(|t| (crate::clock::stamp() - t).max(0)),
             "retention": retention,
             "rows": rows,
         }))
@@ -2754,7 +2751,7 @@ impl Db {
         self.conn()
             .query_row(
                 "SELECT 1 FROM session WHERE token_hash=?1 AND expires_at > ?2",
-                params![token_hash, Utc::now().timestamp()],
+                params![token_hash, crate::clock::stamp()],
                 |_| Ok(()),
             )
             .optional()
@@ -2771,7 +2768,7 @@ impl Db {
             "SELECT token_hash, expires_at FROM session WHERE expires_at > ?1 ORDER BY expires_at DESC",
         )?;
         let rows = stmt
-            .query_map([Utc::now().timestamp()], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([crate::clock::stamp()], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         Ok(rows)
     }
@@ -2805,7 +2802,7 @@ impl Db {
     }
 
     pub fn expire_sessions(&self) -> Result<()> {
-        self.conn().execute("DELETE FROM session WHERE expires_at <= ?1", [Utc::now().timestamp()])?;
+        self.conn().execute("DELETE FROM session WHERE expires_at <= ?1", [crate::clock::stamp()])?;
         Ok(())
     }
 }
@@ -2933,16 +2930,11 @@ fn row_to_node(r: &rusqlite::Row<'_>) -> Node {
 
 /// Start of the billing period containing `today`, given a reset day of month.
 /// A reset day past the end of a short month lands on that month's last day.
-pub fn period_start(today: NaiveDate, reset_day: u32) -> NaiveDate {
-    let day = reset_day.clamp(1, 31);
-    let clamped = |y: i32, m: u32| {
-        let last =
-            NaiveDate::from_ymd_opt(if m == 12 { y + 1 } else { y }, if m == 12 { 1 } else { m + 1 }, 1)
-                .unwrap()
-                .pred_opt()
-                .unwrap()
-                .day();
-        NaiveDate::from_ymd_opt(y, m, day.min(last)).unwrap()
+pub fn period_start(today: Date, reset_day: u32) -> Date {
+    let day = reset_day.clamp(1, 31) as i8;
+    let clamped = |y: i16, m: i8| {
+        let last = Date::new(y, m, 1).unwrap().days_in_month();
+        Date::new(y, m, day.min(last)).unwrap()
     };
     let this = clamped(today.year(), today.month());
     if today >= this {
@@ -2960,6 +2952,24 @@ mod tests {
 
     fn db() -> Db {
         Db::open(":memory:").unwrap()
+    }
+
+    /// The hub's wall clock at noon on a date: a reading that is unambiguously
+    /// inside the day it names, whatever the zone the test machine runs in.
+    fn noon(y: i16, m: i8, d: i8) -> ZonedDateTime {
+        crate::clock::zone()
+            .to_zoned_datetime(jiff::civil::DateTime::new(y, m, d, 12, 0, 0, 0).unwrap())
+            .unwrap()
+    }
+
+    /// The hub's clock `days` ago, and `days` ahead of it: whole days, so a
+    /// boundary the test names is on the wrong side by construction.
+    fn ago(days: i64) -> ZonedDateTime {
+        crate::clock::now().checked_sub(jiff::Span::new().days(days)).unwrap()
+    }
+
+    fn ahead(days: i64) -> ZonedDateTime {
+        crate::clock::now().checked_add(jiff::Span::new().days(days)).unwrap()
     }
 
     #[test]
@@ -3335,7 +3345,7 @@ mod tests {
         let scratch = Scratch::new();
         let db = Db::open(&scratch.0).unwrap();
         let id = node(&db, 1);
-        let now = Utc::now().timestamp();
+        let now = crate::clock::stamp();
 
         assert_eq!(db.stats().unwrap()["oldest"], serde_json::Value::Null, "no history, no start");
         assert_eq!(db.stats().unwrap()["oldest_ago"], serde_json::Value::Null, "the panel shows a dash");
@@ -3382,7 +3392,7 @@ mod tests {
         let scratch = Scratch::new();
         let db = Db::open(&scratch.0).unwrap();
         let id = node(&db, 1);
-        let now = Utc::now().timestamp();
+        let now = crate::clock::stamp();
         let sample = serde_json::json!({"cpu": 1.0, "mem_used": 1, "swap_used": 1, "disk_used": 1,
             "net_rx": 1, "net_tx": 1, "tcp": 1, "udp": 1, "procs": 1});
         // Every row strictly before `now`: `prune(0)` cuts at its own `Utc::now()`,
@@ -3506,20 +3516,20 @@ mod tests {
         let id = node(&db, 1);
 
         // The first report only establishes the baseline.
-        let t = db.accumulate(id, "boot-a", (5_000, 3_000), Local::now(), None).unwrap();
+        let t = db.accumulate(id, "boot-a", (5_000, 3_000), crate::clock::now(), None).unwrap();
         assert_eq!((t.total_rx, t.total_tx), (0, 0));
 
-        let t = db.accumulate(id, "boot-a", (9_000, 6_000), Local::now(), None).unwrap();
+        let t = db.accumulate(id, "boot-a", (9_000, 6_000), crate::clock::now(), None).unwrap();
         assert_eq!((t.total_rx, t.total_tx), (4_000, 3_000));
 
         // Reboot: a new boot_id with counters restarting near zero. The total must
         // not fall back to the fresh value, and the 700 bytes moved before the
         // first report are not booked, nothing having measured them.
-        let t = db.accumulate(id, "boot-b", (700, 400), Local::now(), None).unwrap();
+        let t = db.accumulate(id, "boot-b", (700, 400), crate::clock::now(), None).unwrap();
         assert_eq!((t.total_rx, t.total_tx), (4_000, 3_000), "a reboot must not reset the total");
 
         // Counting resumes from the new baseline.
-        let t = db.accumulate(id, "boot-b", (1_700, 900), Local::now(), None).unwrap();
+        let t = db.accumulate(id, "boot-b", (1_700, 900), crate::clock::now(), None).unwrap();
         assert_eq!((t.total_rx, t.total_tx), (5_000, 3_500));
         assert_eq!((t.month_rx, t.month_tx), (5_000, 3_500));
     }
@@ -3534,15 +3544,16 @@ mod tests {
         let id = node(&db, 1);
         let (a, b) = (100_000_000_000, 80_000_000_000); // two lifetime counters
 
-        db.accumulate(id, "boot-a", (a, a), Local::now(), None).unwrap();
-        let t = db.accumulate(id, "boot-a", (a + 1_000, a + 1_000), Local::now(), None).unwrap();
+        db.accumulate(id, "boot-a", (a, a), crate::clock::now(), None).unwrap();
+        let t = db.accumulate(id, "boot-a", (a + 1_000, a + 1_000), crate::clock::now(), None).unwrap();
         assert_eq!(t.total_rx, 1_000, "the real machine's own traffic still counts");
 
         // Every swap presents a boot_id with no baseline, so every swap books
         // nothing.
         for round in 0..3 {
-            db.accumulate(id, "boot-b", (b + round, b + round), Local::now(), None).unwrap();
-            db.accumulate(id, "boot-a", (a + 1_000 + round, a + 1_000 + round), Local::now(), None).unwrap();
+            db.accumulate(id, "boot-b", (b + round, b + round), crate::clock::now(), None).unwrap();
+            db.accumulate(id, "boot-a", (a + 1_000 + round, a + 1_000 + round), crate::clock::now(), None)
+                .unwrap();
         }
         let t = db.all_traffic()[&id].clone();
         assert!(t.total_rx < 10_000, "six swaps booked {} bytes, not a lifetime counter", t.total_rx);
@@ -3555,9 +3566,9 @@ mod tests {
     fn a_reboot_after_the_node_was_last_seen_books_the_counters_since_boot() {
         let db = db();
         let id = node(&db, 1);
-        let now = Local::now();
+        let now = crate::clock::now();
         let total = |epoch: &str, counters: i64, booted: i64| {
-            db.accumulate(id, epoch, (counters, counters), now, Some(booted)).unwrap().total_rx
+            db.accumulate(id, epoch, (counters, counters), now.clone(), Some(booted)).unwrap().total_rx
         };
         assert_eq!(total("k1/a", 500_000_000_000, 0), 0, "a first reading is a baseline");
         db.touch_seen(id, 1_000, &serde_json::Value::Null).unwrap();
@@ -3571,27 +3582,27 @@ mod tests {
     fn a_shrinking_reading_re_aligns_instead_of_re_counting_history() {
         let db = db();
         let id = node(&db, 1);
-        db.accumulate(id, "boot-a", (10_000, 10_000), Local::now(), None).unwrap();
-        let t = db.accumulate(id, "boot-a", (12_000, 12_000), Local::now(), None).unwrap();
+        db.accumulate(id, "boot-a", (10_000, 10_000), crate::clock::now(), None).unwrap();
+        let t = db.accumulate(id, "boot-a", (12_000, 12_000), crate::clock::now(), None).unwrap();
         assert_eq!((t.total_rx, t.total_tx), (2_000, 2_000));
 
         // The same boot with a reduced reading: an interface included in the sum
         // has gone, so this is the remainder of the machine's history rather than
         // new bytes.
-        let t = db.accumulate(id, "boot-a", (500, 500), Local::now(), None).unwrap();
+        let t = db.accumulate(id, "boot-a", (500, 500), crate::clock::now(), None).unwrap();
         assert_eq!((t.total_rx, t.total_tx), (2_000, 2_000));
 
         // Aligned to the smaller baseline, counting resumes from there.
-        let t = db.accumulate(id, "boot-a", (900, 900), Local::now(), None).unwrap();
+        let t = db.accumulate(id, "boot-a", (900, 900), crate::clock::now(), None).unwrap();
         assert_eq!((t.total_rx, t.total_tx), (2_400, 2_400));
 
         // A new boot realigns identically, for the same reason: it has no baseline
         // either.
-        let t = db.accumulate(id, "boot-b", (300, 300), Local::now(), None).unwrap();
+        let t = db.accumulate(id, "boot-b", (300, 300), crate::clock::now(), None).unwrap();
         assert_eq!((t.total_rx, t.total_tx), (2_400, 2_400));
 
         // One direction shrinking does not deprive the other of its increment.
-        let t = db.accumulate(id, "boot-b", (100, 900), Local::now(), None).unwrap();
+        let t = db.accumulate(id, "boot-b", (100, 900), crate::clock::now(), None).unwrap();
         assert_eq!((t.total_rx, t.total_tx), (2_400, 3_000));
     }
 
@@ -3602,21 +3613,21 @@ mod tests {
     fn day_and_month_restart_independently_while_the_total_keeps_climbing() {
         let db = db();
         let id = node(&db, 1);
-        db.accumulate(id, "boot-a", (0, 0), Local::now(), None).unwrap();
-        let t = db.accumulate(id, "boot-a", (8_000, 4_000), Local::now(), None).unwrap();
+        db.accumulate(id, "boot-a", (0, 0), crate::clock::now(), None).unwrap();
+        let t = db.accumulate(id, "boot-a", (8_000, 4_000), crate::clock::now(), None).unwrap();
         assert_eq!((t.day_rx, t.day_tx), (8_000, 4_000));
         assert_eq!((t.month_rx, t.month_tx), (8_000, 4_000));
 
         // Midnight passes, forced through the stored date the rollover reads.
         db.conn().execute("UPDATE traffic SET day_start='1999-01-01' WHERE node_id=?1", [id]).unwrap();
-        let t = db.accumulate(id, "boot-a", (9_500, 4_600), Local::now(), None).unwrap();
+        let t = db.accumulate(id, "boot-a", (9_500, 4_600), crate::clock::now(), None).unwrap();
         assert_eq!((t.day_rx, t.day_tx), (1_500, 600), "a new day counts only this report's delta");
         assert_eq!(t.month_rx, 9_500, "the month is not a day");
         assert_eq!(t.total_rx, 9_500, "and the total is neither");
 
         // The billing period then rolls over, partway through that same day.
         db.conn().execute("UPDATE traffic SET month_start='1999-01-01' WHERE node_id=?1", [id]).unwrap();
-        let t = db.accumulate(id, "boot-a", (10_000, 4_700), Local::now(), None).unwrap();
+        let t = db.accumulate(id, "boot-a", (10_000, 4_700), crate::clock::now(), None).unwrap();
         assert_eq!((t.month_rx, t.month_tx), (500, 100), "a new period counts only this report's delta");
         assert_eq!((t.day_rx, t.day_tx), (2_000, 700), "the day carries on across a billing rollover");
         assert_eq!(t.total_rx, 10_000, "lifetime total is untouched by either rollover");
@@ -3629,10 +3640,9 @@ mod tests {
     /// requires, and a stamp later than today is not held to.
     #[test]
     fn a_reading_is_never_booked_into_a_period_already_left() {
-        use chrono::TimeZone;
         let db = db();
         let id = node(&db, 20);
-        let on = |d: u32| Local.with_ymd_and_hms(2026, 9, d, 12, 0, 0).unwrap();
+        let on = |d: i8| noon(2026, 9, d);
         db.accumulate(id, "boot-a", (1_000, 0), on(24), None).unwrap();
         db.accumulate(id, "boot-a", (3_000, 0), on(24), None).unwrap();
         let t = db.accumulate(id, "boot-a", (3_500, 0), on(23), None).unwrap();
@@ -3648,14 +3658,13 @@ mod tests {
         // A correction stamps the current period; a reading from the one before,
         // held over the boundary, lands on top of it rather than discarding it.
         db.set_traffic(id, &TrafficPatch { month_rx: Some(10_000), ..Default::default() }).unwrap();
-        let t =
-            db.accumulate(id, "boot-a", (4_500, 0), Local::now() - chrono::Duration::days(40), None).unwrap();
+        let t = db.accumulate(id, "boot-a", (4_500, 0), ago(40), None).unwrap();
         assert_eq!(t.month_rx, 10_500, "the correction survives a reading dated before it");
 
         // A clock a year ahead stamps its own day and period. Once it is stepped
         // back, the next reading returns the row to today.
-        db.accumulate(id, "boot-a", (5_000, 0), Local::now() + chrono::Duration::days(365), None).unwrap();
-        db.accumulate(id, "boot-a", (5_200, 0), Local::now(), None).unwrap();
+        db.accumulate(id, "boot-a", (5_000, 0), ahead(365), None).unwrap();
+        db.accumulate(id, "boot-a", (5_200, 0), crate::clock::now(), None).unwrap();
         let t = db.all_traffic().remove(&id).unwrap();
         assert_eq!((t.day_rx, t.month_rx), (200, 200), "today reads what moved today, not zero");
     }
@@ -3667,8 +3676,8 @@ mod tests {
     fn a_node_that_went_quiet_before_a_boundary_reads_as_zero_this_period() {
         let db = db();
         let id = node(&db, 1);
-        db.accumulate(id, "boot-a", (0, 0), Local::now(), None).unwrap();
-        db.accumulate(id, "boot-a", (8_000, 4_000), Local::now(), None).unwrap();
+        db.accumulate(id, "boot-a", (0, 0), crate::clock::now(), None).unwrap();
+        db.accumulate(id, "boot-a", (8_000, 4_000), crate::clock::now(), None).unwrap();
         assert_eq!(db.all_traffic()[&id].day_rx, 8_000, "still today, so it still counts");
 
         // Offline across both boundaries, with no report to restart either.
@@ -3681,7 +3690,7 @@ mod tests {
         let t = db.all_traffic()[&id].clone();
         assert_eq!((t.day_rx, t.day_tx), (0, 0), "yesterday's bytes are not today's");
         assert_eq!((t.month_rx, t.month_tx), (0, 0), "last period's bytes are not this period's");
-        assert_eq!(t.month_start, period_start(Local::now().date_naive(), 1).to_string());
+        assert_eq!(t.month_start, period_start(crate::clock::today(), 1).to_string());
         assert_eq!((t.total_rx, t.total_tx), (8_000, 4_000), "the lifetime total never resets");
     }
 
@@ -3694,7 +3703,7 @@ mod tests {
 
     #[test]
     fn period_start_handles_short_months_and_wraparound() {
-        let d = |y, m, day| NaiveDate::from_ymd_opt(y, m, day).unwrap();
+        let d = |y, m, day| Date::new(y, m, day).unwrap();
         // Reset on the 15th, today the 20th: the current month.
         assert_eq!(period_start(d(2026, 3, 20), 15), d(2026, 3, 15));
         // The reset day itself counts as the start of the new period.
@@ -3721,7 +3730,7 @@ mod tests {
             ..Default::default()
         };
         let task = db.save_ping_task(&probe(vec![id])).unwrap();
-        db.accumulate(id, "b", (10, 10), Local::now(), None).unwrap();
+        db.accumulate(id, "b", (10, 10), crate::clock::now(), None).unwrap();
         db.insert_metric(id, 1, &serde_json::json!({"cpu": 1.0})).unwrap();
         db.insert_pings(id, &[(task, 1, 42, 0)]).unwrap();
         db.delete_node(id).unwrap();
@@ -3851,7 +3860,7 @@ mod tests {
     fn a_result_left_by_a_deleted_probe_does_not_stop_the_rollup() {
         let db = db();
         let id = node(&db, 1);
-        let now = Utc::now().timestamp();
+        let now = crate::clock::stamp();
         let hour = (now - 3 * 3_600).div_euclid(3_600) * 3_600;
         db.conn()
             .execute(
@@ -3954,7 +3963,7 @@ mod tests {
     fn a_month_correction_is_stamped_with_the_period_it_was_made_in() {
         let db = db();
         let id = node(&db, 1);
-        db.accumulate(id, "boot-a", (0, 0), Local::now(), None).unwrap();
+        db.accumulate(id, "boot-a", (0, 0), crate::clock::now(), None).unwrap();
         // A node silent since before its reset day still holds the old period.
         db.conn().execute("UPDATE traffic SET month_start='1999-01-01' WHERE node_id=?1", [id]).unwrap();
 
@@ -3971,7 +3980,7 @@ mod tests {
         let t = db.all_traffic().remove(&id).unwrap();
         assert_eq!((t.month_rx, t.month_tx), (300, 100), "the correction reads back as this period's");
 
-        let t = db.accumulate(id, "boot-a", (500, 50), Local::now(), None).unwrap();
+        let t = db.accumulate(id, "boot-a", (500, 50), crate::clock::now(), None).unwrap();
         assert_eq!((t.month_rx, t.month_tx), (800, 150), "and the next report adds to it");
         assert_eq!((t.total_rx, t.total_tx), (4_500, 2_050));
     }
@@ -3997,8 +4006,8 @@ mod tests {
         assert_eq!(n.price, 0.0);
         assert_eq!(n.expires_at, None);
 
-        db.accumulate(id, "boot", (0, 0), Local::now(), None).unwrap();
-        db.accumulate(id, "boot", (120_000, 10_000), Local::now(), None).unwrap();
+        db.accumulate(id, "boot", (0, 0), crate::clock::now(), None).unwrap();
+        db.accumulate(id, "boot", (120_000, 10_000), crate::clock::now(), None).unwrap();
         db.set_traffic(id, &TrafficPatch { month_tx: Some(3_000), ..Default::default() }).unwrap();
         let t = db.all_traffic().remove(&id).unwrap();
         assert_eq!((t.total_rx, t.total_tx, t.month_rx, t.month_tx), (120_000, 10_000, 120_000, 3_000));
@@ -4222,7 +4231,7 @@ mod tests {
         release_file(&old);
         db.check_backup(&old).unwrap();
         db.restore_from(&old).unwrap();
-        let now = Utc::now().timestamp();
+        let now = crate::clock::stamp();
         let hour = (now - 3 * 3_600).div_euclid(3_600) * 3_600;
         db.insert_metric(1, hour, &serde_json::json!({"cpu": 1.0})).unwrap();
         db.roll_up(now, 1).unwrap();
@@ -4234,17 +4243,17 @@ mod tests {
     fn prune_drops_history_but_never_traffic_totals() {
         let db = db();
         let id = node(&db, 1);
-        db.accumulate(id, "b", (100, 100), Local::now(), None).unwrap();
-        db.accumulate(id, "b", (900, 900), Local::now(), None).unwrap();
-        let old = Utc::now().timestamp() - 40 * 86_400;
+        db.accumulate(id, "b", (100, 100), crate::clock::now(), None).unwrap();
+        db.accumulate(id, "b", (900, 900), crate::clock::now(), None).unwrap();
+        let old = crate::clock::stamp() - 40 * 86_400;
         db.insert_metric(id, old, &serde_json::json!({"cpu": 1.0})).unwrap();
-        db.insert_metric(id, Utc::now().timestamp(), &serde_json::json!({"cpu": 2.0})).unwrap();
-        let detailed = Utc::now().timestamp() / 60 * 60 - 6 * 86_400;
+        db.insert_metric(id, crate::clock::stamp(), &serde_json::json!({"cpu": 2.0})).unwrap();
+        let detailed = crate::clock::stamp() / 60 * 60 - 6 * 86_400;
         db.insert_metric(id, detailed, &serde_json::json!({"cpu": 3.0})).unwrap();
 
         db.prune(30).unwrap();
         assert_eq!(db.metrics(id, Span::minutes(0, 60)).unwrap().len(), 3, "unfolded minutes are kept");
-        db.roll_up(Utc::now().timestamp(), 30).unwrap();
+        db.roll_up(crate::clock::stamp(), 30).unwrap();
         db.prune(30).unwrap();
         assert_eq!(db.metrics(id, Span::minutes(0, 60)).unwrap().len(), 2);
         let kept: i64 = db
@@ -4570,7 +4579,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let now = Utc::now().timestamp();
+        let now = crate::clock::stamp();
         let hour = (now - 3 * 3_600).div_euclid(3_600) * 3_600;
         for minute in 0..4 {
             db.insert_pings(id, &[(task, hour + minute * 60, 40, i64::from(minute < 3))]).unwrap();

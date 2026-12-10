@@ -24,7 +24,17 @@ hex = "0.4"
 futures-core = "0.3"
 # Already built for rustls; verifies the agent binaries the hub relays.
 ring = "0.17"
-chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+# Dates and times. `ZonedDateTime` is the hub's own clock -- the panel's figures, the
+# traffic boundaries and the expiry dates a person types are all read in the
+# operator's time zone -- and `Timestamp` is the stamp that goes into SQLite and
+# onto the wire. Replaces chrono, which its maintainer soft-deprecated in favour
+# of this crate (RUSTSEC-2026-0543).
+#
+# The time zone database is the system's, exactly as chrono's was: a hub in a
+# container without tzdata reads UTC. `tzdb-bundle-always` would pin that down
+# for every host at the cost of about a quarter of a megabyte in the binary
+# (measured: 7,956,600 -> 8,206,968 bytes with the feature on).
+jiff = "1"
 rust-embed = { version = "8", features = ["include-exclude"] }
 mime_guess = "2"
 tokio-util = { version = "0.7", features = ["io"] }

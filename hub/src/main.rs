@@ -27,6 +27,7 @@ macro_rules! refuse {
 mod agent_ws;
 mod api;
 mod auth;
+mod clock;
 mod db;
 mod frontend;
 mod notify;
@@ -43,7 +44,8 @@ use axum::http::{header, Extensions, HeaderMap, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
 use axum::Router;
-use chrono::{DateTime, Local, Months, NaiveDate, TimeZone, Timelike, Utc};
+use jiff::civil::Date;
+use jiff::{Span, ZonedDateTime};
 use tokio::signal::unix::{signal, SignalKind};
 use tower_http::compression::Predicate;
 use tracing::{info, warn};
@@ -457,7 +459,7 @@ pub async fn read_versions(app: &App) -> Option<ReleaseVersions> {
 /// both, which is what this did before the file existed and what a release cut
 /// before it did.
 pub async fn releases_now(app: &App, max_age: i64) -> Releases {
-    let now = Utc::now().timestamp();
+    let now = crate::clock::stamp();
     // Poisoning is ignored on purpose. The lock holds version numbers kept for
     // display, so a write interrupted by a panic leaves nothing a reader has to
     // trust; refusing to read it would take the panel down with it.
@@ -1337,11 +1339,11 @@ fn cycle_name(months: u32) -> String {
 
 /// A node still reporting past its expiry date has been renewed, so the date is
 /// rolled forward by whole cycles until it lies in the future.
-fn renewed(expires: NaiveDate, cycle: &str, today: NaiveDate) -> Option<NaiveDate> {
-    let months = Months::new(cycle_months(cycle)?);
+fn renewed(expires: Date, cycle: &str, today: Date) -> Option<Date> {
+    let months = Span::new().months(i64::from(cycle_months(cycle)?));
     let mut next = expires;
     while next < today {
-        next = next.checked_add_months(months)?;
+        next = next.checked_add(months).ok()?;
     }
     (next != expires).then_some(next)
 }
@@ -1350,7 +1352,7 @@ fn renew_online_nodes(app: &App) -> Result<()> {
     // The hub's local timezone, as with the traffic boundaries: an expiry date
     // is one a person entered, and on a UTC+8 hub `Utc` reports the previous day
     // until 08:00 while the panel already shows it expired.
-    let today = Local::now().date_naive();
+    let today = crate::clock::today();
     let online: Vec<i64> = app.agents.read().unwrap_or_else(|e| e.into_inner()).keys().copied().collect();
     let nodes = app.db.nodes()?;
     let mut rolled = Vec::new();
@@ -1358,7 +1360,7 @@ fn renew_online_nodes(app: &App) -> Result<()> {
         if !online.contains(&node.id) {
             continue;
         }
-        let Some(expires) = node.expires_at.as_deref().and_then(|d| d.parse::<NaiveDate>().ok()) else {
+        let Some(expires) = node.expires_at.as_deref().and_then(|d| d.parse::<Date>().ok()) else {
             continue;
         };
         let Some(next) = renewed(expires, &node.billing_cycle, today) else { continue };
@@ -1393,7 +1395,7 @@ async fn housekeeping(app: Shared) {
             warn!("exchange rates: {e:#}");
         }
         // After the roll-over, so the digest lists dates as they now stand.
-        match notify::expiry_digest(&app, Local::now()) {
+        match notify::expiry_digest(&app, crate::clock::now()) {
             Ok(Some(note)) => notify::send(&app, note),
             Ok(None) => {}
             Err(e) => warn!("expiry digest failed: {e:#}"),
@@ -1406,7 +1408,7 @@ async fn housekeeping(app: Shared) {
         let history = app.clone();
         let done = tokio::task::spawn_blocking(move || {
             let keep = history.db.retention_days();
-            match history.db.roll_up(Utc::now().timestamp(), keep) {
+            match history.db.roll_up(crate::clock::stamp(), keep) {
                 // More than the hour a pass normally folds is a catch-up, logged
                 // for the disk activity it causes.
                 Ok(folded) if folded > 1 => info!("folded {folded} hours of history into the hourly tier"),
@@ -1419,14 +1421,18 @@ async fn housekeeping(app: Shared) {
         if let Err(e) = done.map_err(anyhow::Error::from).and_then(|r| r) {
             warn!("maintaining history failed: {e:#}");
         }
-        tokio::time::sleep(until_next_hour(Local::now())).await;
+        tokio::time::sleep(until_next_hour(crate::clock::now())).await;
     }
 }
 
 /// Time from `now` to the start of the next hour on its clock. Read afresh on
 /// every pass, so a clock step or a daylight-saving change shifts no later one.
-fn until_next_hour<Tz: TimeZone>(now: DateTime<Tz>) -> std::time::Duration {
-    std::time::Duration::from_secs(u64::from(3_600 - now.minute() * 60 - now.second()))
+fn until_next_hour(now: ZonedDateTime) -> std::time::Duration {
+    // The clock's own minute and second, not UTC's: in a half-hour zone the two
+    // disagree by half an hour twice a day. Widened out of `i8`, where 3600 less
+    // even the largest minute does not fit.
+    let (minute, second) = (i32::from(now.minute()), i32::from(now.second()));
+    std::time::Duration::from_secs((3_600 - minute * 60 - second).max(0) as u64)
 }
 
 /// Which answers the hub compresses. Not the agent binary, already compressed,
@@ -1592,7 +1598,7 @@ mod tests {
 
     #[test]
     fn an_expired_node_that_is_still_up_rolls_forward_whole_cycles() {
-        let d = |s: &str| s.parse::<NaiveDate>().unwrap();
+        let d = |s: &str| s.parse::<Date>().unwrap();
         // One day past a monthly expiry: the next month, clamped to its end.
         assert_eq!(renewed(d("2026-01-31"), "monthly", d("2026-02-01")), Some(d("2026-02-28")));
         // Years overdue: cycles are added until the date is in the future.
@@ -1609,7 +1615,7 @@ mod tests {
     #[test]
     fn only_an_online_node_is_renewed() {
         let app = app("");
-        let yesterday = (Local::now().date_naive() - chrono::Days::new(1)).to_string();
+        let yesterday = crate::clock::today().yesterday().unwrap().to_string();
         let mut ids = Vec::new();
         for name in ["up", "down"] {
             let id = app
@@ -1633,8 +1639,11 @@ mod tests {
     /// The hour is the local one, which in a half-hour zone is not UTC's.
     #[test]
     fn housekeeping_wakes_on_the_local_hour() {
-        let india = chrono::FixedOffset::east_opt(5 * 3_600 + 1_800).unwrap();
-        let at = |h, m, s| until_next_hour(india.with_ymd_and_hms(2026, 9, 23, h, m, s).unwrap()).as_secs();
+        let india = jiff::tz::TimeZone::fixed(jiff::tz::Offset::from_seconds(5 * 3_600 + 1_800).unwrap());
+        let at = |h, m, s| {
+            let clock = india.to_zoned_datetime(jiff::civil::DateTime::new(2026, 9, 23, h, m, s, 0).unwrap());
+            until_next_hour(clock.unwrap()).as_secs()
+        };
         assert_eq!(at(23, 59, 30), 30, "the midnight pass lands as the date changes");
         assert_eq!(at(10, 0, 0), 3_600);
     }
@@ -2022,7 +2031,7 @@ mod tests {
     /// directory must not survive a release by hours.
     #[test]
     fn a_release_lookup_is_held_for_six_hours_and_a_failed_one_for_ten_minutes() {
-        let now = Utc::now().timestamp();
+        let now = crate::clock::stamp();
         const SRC: &str = "https://dl.example.com/p";
         let read = |read_at, hub: &str, agent: &str| Releases {
             read_at,

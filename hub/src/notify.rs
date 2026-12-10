@@ -17,7 +17,8 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{DateTime, Local, NaiveDate, TimeZone, Timelike, Utc};
+use jiff::civil::Date;
+use jiff::ZonedDateTime;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -684,7 +685,7 @@ async fn post(app: &App, channel: &Channel, note: &Note) -> Result<(), Failure> 
 /// Queues an alert without waiting, so that sign-in and housekeeping never
 /// stall behind a slow channel.
 pub fn send(app: &App, mut note: Note) {
-    note.time = Utc::now().timestamp();
+    note.time = crate::clock::stamp();
     if let Err(mpsc::error::TrySendError::Full(note)) = app.notes.try_send(note) {
         warn!("notification queue is full; dropped {:?}", note.title);
     }
@@ -778,7 +779,7 @@ pub async fn test(_: Admin, State(app): State<Shared>, Query(which): Query<Which
         event: "test",
         title: "✅ 测试通知".into(),
         message: "收到这条说明通知渠道可用".into(),
-        time: Utc::now().timestamp(),
+        time: crate::clock::stamp(),
         ..Default::default()
     };
     let mut failed = Vec::new();
@@ -815,9 +816,9 @@ pub fn renewed(app: &App, items: Vec<(&str, String)>) {
 /// window. The date is stored once sent, so a restart does not repeat it, and
 /// not while no channel is configured, so one configured later that day still
 /// receives the digest.
-pub fn expiry_digest(app: &App, now: DateTime<Local>) -> Result<Option<Note>> {
+pub fn expiry_digest(app: &App, now: ZonedDateTime) -> Result<Option<Note>> {
     let days = number(app, "notify_expiry");
-    let today = now.date_naive();
+    let today = now.date();
     if days == 0
         || now.hour() < 9
         || app.db.get("notify_expiry_sent") == Some(today.to_string())
@@ -825,13 +826,13 @@ pub fn expiry_digest(app: &App, now: DateTime<Local>) -> Result<Option<Note>> {
     {
         return Ok(None);
     }
-    let mut soon: Vec<(NaiveDate, String)> = app
+    let mut soon: Vec<(Date, String)> = app
         .db
         .nodes()?
         .into_iter()
         .filter_map(|n| {
-            let date = n.expires_at.as_deref()?.parse::<NaiveDate>().ok()?;
-            (0..=days).contains(&(date - today).num_days()).then_some((date, n.name))
+            let date = n.expires_at.as_deref()?.parse::<Date>().ok()?;
+            (0..=days).contains(&crate::clock::days_between(today, date)).then_some((date, n.name))
         })
         .collect();
     soon.sort();
@@ -839,7 +840,7 @@ pub fn expiry_digest(app: &App, now: DateTime<Local>) -> Result<Option<Note>> {
     let items = soon
         .iter()
         .map(|(date, name)| {
-            let left = match (*date - today).num_days() {
+            let left = match crate::clock::days_between(today, *date) {
                 0 => "今天到期".into(),
                 d => format!("还剩 {d} 天"),
             };
@@ -896,7 +897,7 @@ pub async fn watch(app: Shared) {
     loop {
         ticker.tick().await;
         // Synchronous database work, kept off the runtime threads like a report.
-        match tokio::task::block_in_place(|| sweep(&app, &mut watch, Utc::now().timestamp())) {
+        match tokio::task::block_in_place(|| sweep(&app, &mut watch, crate::clock::stamp())) {
             Ok(notes) => notes.into_iter().for_each(|note| send(&app, note)),
             Err(e) => warn!("notification sweep failed: {e:#}"),
         }
@@ -1039,7 +1040,7 @@ fn site_name(app: &App) -> String {
 /// Hub-local time with its offset: a hub in a container commonly runs on UTC
 /// while its operator reads local time.
 fn clock(ts: i64) -> String {
-    Local.timestamp_opt(ts, 0).single().map(|t| t.format("%m-%d %H:%M %:z").to_string()).unwrap_or_default()
+    crate::clock::at(ts).map(|t| t.strftime("%m-%d %H:%M %:z").to_string()).unwrap_or_default()
 }
 
 /// GiB, labelled GB as in the panel.
@@ -1696,7 +1697,11 @@ mod tests {
     #[test]
     fn the_expiry_digest_is_sent_once_a_day_from_nine() {
         let app = app();
-        let at = |h| Local.with_ymd_and_hms(2026, 9, 15, h, 0, 0).unwrap();
+        let at = |h| {
+            crate::clock::zone()
+                .to_zoned_datetime(jiff::civil::DateTime::new(2026, 9, 15, h, 0, 0, 0).unwrap())
+                .unwrap()
+        };
         for (name, date) in
             [("later", "2026-09-30"), ("soon", "2026-09-20"), ("today", "2026-09-15"), ("gone", "2026-09-14")]
         {

@@ -318,7 +318,13 @@ impl Message {
         out.push_str(&format!("From: {}\r\n", header_value(&self.from)));
         out.push_str(&format!("To: {}\r\n", header_value(&self.to.join(", "))));
         out.push_str(&format!("Subject: {}\r\n", encode_header(&self.subject)));
-        out.push_str(&format!("Date: {}\r\n", chrono::Utc::now().to_rfc2822()));
+        // Hub-local time with its offset, the clock `notify::clock` draws the same
+        // way: a hub in a container commonly runs on UTC while its operator reads
+        // local time. Left out rather than sent empty if the clock cannot be
+        // rendered at all, which takes a date outside the format's range.
+        if let Ok(date) = jiff::fmt::rfc2822::to_string(&crate::clock::now()) {
+            out.push_str(&format!("Date: {date}\r\n"));
+        }
         out.push_str(&format!("Message-ID: {}\r\n", message_id(&self.from)));
         out.push_str("MIME-Version: 1.0\r\n");
         out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
@@ -410,7 +416,7 @@ fn message_id(from: &str) -> String {
     let domain = bare(from).split('@').nth(1).unwrap_or_default();
     let domain = domain.trim_end_matches('>').trim_end_matches('.').trim();
     let domain = if domain.is_empty() { "probe-hub.local" } else { domain };
-    format!("<{}.{:016x}@{}>", chrono::Utc::now().timestamp(), rand::random::<u64>(), domain)
+    format!("<{}.{:016x}@{}>", crate::clock::stamp(), rand::random::<u64>(), domain)
 }
 
 /// The name this client announces. A real hostname where the process can read

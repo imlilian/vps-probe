@@ -11,7 +11,8 @@ use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{DateTime, Local, NaiveDate, Utc};
+use jiff::civil::Date;
+use jiff::ZonedDateTime;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tracing::{debug, info, warn};
@@ -209,7 +210,7 @@ fn node_view(
     current: Option<&Agent>,
     traffic: &Traffic,
     full: bool,
-    now: DateTime<Local>,
+    now: ZonedDateTime,
 ) -> Value {
     // The three capacities arrive in every `Metrics`. The stored figure follows the
     // reports a minute at a time and as the session ends, so it lags a disk mounted
@@ -248,7 +249,7 @@ fn node_view(
         // subtracting `last_seen` from its own clock is off by as much as that
         // clock is, and one eight hours fast shows a node that dropped a minute
         // ago as offline for eight hours. Null for a node never seen.
-        "last_seen_ago": (last_seen > 0).then(|| (now.timestamp() - last_seen).max(0)),
+        "last_seen_ago": (last_seen > 0).then(|| (now.timestamp().as_second() - last_seen).max(0)),
         "metrics": current.map(|a| a.metrics.clone()).unwrap_or(Value::Null),
         "os": node.os,
         "kernel": node.kernel,
@@ -268,7 +269,7 @@ fn node_view(
         // on the visitor's clock would, with the hub on UTC and the visitor on
         // UTC+8, show every online node expired for eight hours each cycle
         // before the hub rolls its date forward.
-        "expires_in": node.expires_at.as_deref().and_then(|d| d.parse::<NaiveDate>().ok()).map(|d| (d - now.date_naive()).num_days()),
+        "expires_in": node.expires_at.as_deref().and_then(|d| d.parse::<Date>().ok()).map(|d| crate::clock::days_between(now.date(), d)),
         "traffic_limit": node.traffic_limit,
         "traffic_mode": node.traffic_mode,
         "traffic_reset_day": node.traffic_reset_day,
@@ -342,11 +343,11 @@ fn visible_nodes(app: &App, full: bool) -> Result<Vec<Value>, anyhow::Error> {
     let traffic = app.db.all_traffic();
     let agents = app.agents.read().unwrap_or_else(|e| e.into_inner());
     let none = Traffic::default();
-    let now = Local::now();
+    let now = crate::clock::now();
     Ok(nodes
         .iter()
         .filter(|n| full || n.public)
-        .map(|n| node_view(n, agents.get(&n.id), traffic.get(&n.id).unwrap_or(&none), full, now))
+        .map(|n| node_view(n, agents.get(&n.id), traffic.get(&n.id).unwrap_or(&none), full, now.clone()))
         .collect())
 }
 
@@ -450,7 +451,7 @@ pub async fn metrics(
         return answer(StatusCode::SERVICE_UNAVAILABLE, "查询历史的请求太多，稍后再试");
     };
     let hours = w.hours.clamp(1, app.db.retention_days() * 24);
-    let span = span(hours, w.points, Utc::now().timestamp());
+    let span = span(hours, w.points, crate::clock::stamp());
     let wants = |name: &str| w.series.as_deref().is_none_or(|s| s == name);
     let (want_metrics, want_ping) = (wants("metrics"), wants("ping"));
     // Off the runtime: this reads every probe result the node has retained
@@ -576,7 +577,7 @@ pub struct Frame {
 /// a multiplier on database work. Two slots, because the admin view carries
 /// fields the public one must never expose.
 fn current<T>(app: &App, full: bool, read: impl FnOnce(&mut Frame) -> T) -> T {
-    let now = Utc::now().timestamp_millis();
+    let now = crate::clock::millis();
     // Held while the frame is built, so that tabs ticking together build it
     // once; the rest wait for it off the runtime, as for the database.
     let mut cache = db::lock(&app.snapshot);
@@ -1314,7 +1315,7 @@ pub async fn agent_register(
         answer(StatusCode::FORBIDDEN, "registration is closed; open a new window from the panel's node list")
     };
     let until = register_until(&app);
-    let Some(key) = app.db.get("register_key").filter(|k| !k.is_empty() && Utc::now().timestamp() < until)
+    let Some(key) = app.db.get("register_key").filter(|k| !k.is_empty() && crate::clock::stamp() < until)
     else {
         return closed();
     };
@@ -1373,7 +1374,7 @@ pub async fn open_register(_: Admin, State(app): State<Shared>, headers: HeaderM
         return answer(StatusCode::FORBIDDEN, refusal);
     }
     let key = random_token();
-    let until = (Utc::now().timestamp() + REGISTER_WINDOW).to_string();
+    let until = (crate::clock::stamp() + REGISTER_WINDOW).to_string();
     match app.db.set("register_key", &key).and_then(|()| app.db.set("register_until", &until)) {
         Ok(()) => Json(json!({"register_key": key, "register_left": REGISTER_WINDOW})).into_response(),
         Err(e) => fail(e),
@@ -1387,7 +1388,7 @@ pub async fn open_register(_: Admin, State(app): State<Shared>, headers: HeaderM
 /// the command of an open window, and one eight hours slow would show it for
 /// eight hours after the key stopped working.
 fn register_left(app: &App) -> i64 {
-    (register_until(app) - Utc::now().timestamp()).clamp(0, REGISTER_WINDOW)
+    (register_until(app) - crate::clock::stamp()).clamp(0, REGISTER_WINDOW)
 }
 
 /// The stored deadline, 0 when none was ever set. One reading for the gate in
@@ -1884,7 +1885,10 @@ pub async fn db_backup(_: Admin, State(app): State<Shared>) -> Response {
                 (header::CACHE_CONTROL, "no-store".to_owned()),
                 (
                     header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"monitor-{}.db\"", Local::now().format("%Y%m%d-%H%M%S")),
+                    format!(
+                        "attachment; filename=\"monitor-{}.db\"",
+                        crate::clock::now().strftime("%Y%m%d-%H%M%S")
+                    ),
                 ),
             ],
             axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file)),
@@ -3092,7 +3096,7 @@ mod tests {
         // ever asked.
         app.db.set("admin_password_hash", &hash_password("a-long-enough-password").unwrap()).unwrap();
         // In the backup, and so restored with it unless the restore drops it.
-        app.db.create_session(&sha256("backed-up"), Utc::now().timestamp() + 3_600).unwrap();
+        app.db.create_session(&sha256("backed-up"), crate::clock::stamp() + 3_600).unwrap();
 
         // What a restore actually receives: a backup of a hub database.
         let copy = format!("{live}.copy");
@@ -3191,7 +3195,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         let mut agent = crate::agent_ws::Agent::new(7, tx);
         agent.metrics = metrics;
-        agent.last_seen = Utc::now().timestamp();
+        agent.last_seen = crate::clock::stamp();
         app.agents.write().unwrap().insert(id, agent);
         rx
     }
@@ -3227,7 +3231,7 @@ mod tests {
     fn a_history_window_costs_the_same_however_wide_it_is() {
         let app = app();
         let id = node(&app, "n", true);
-        let now = Utc::now().timestamp();
+        let now = crate::clock::stamp();
         // A month of history at the rate the hub writes it, folded as the hourly
         // pass would. Two probes, because the budget is per series and a
         // single-probe fixture would conceal that.
@@ -3309,7 +3313,7 @@ mod tests {
         let app = std::sync::Arc::new(app());
         let id = node(&app, "quiet", true);
         let probe = task(&app, vec![id]);
-        let now = Utc::now().timestamp();
+        let now = crate::clock::stamp();
         // One bucket of a minute, holding a clean handshake and a retransmitted
         // one: one sample apiece, so the figure is 50% rather than near it.
         let bucket = now - 300;
@@ -3358,7 +3362,7 @@ mod tests {
         // Anchored on a bucket boundary, one whole bucket in the past. Anchored on
         // `now`, the rows would straddle the boundary depending on the second the
         // suite runs at.
-        let base = Utc::now().timestamp() / 120 * 120 - 120;
+        let base = crate::clock::stamp() / 120 * 120 - 120;
         // One bucket: a quiet minute and a busy one, then a probe that answered
         // once and timed out three times.
         // The quiet minute predates the peak column, whose default is 0.
@@ -3479,7 +3483,7 @@ mod tests {
         let app = app();
         let id = node(&app, "n", true);
         let probe = task(&app, vec![id]);
-        let base = Utc::now().timestamp() / 60 * 60 - 120;
+        let base = crate::clock::stamp() / 60 * 60 - 120;
         // A full minute at five seconds per round with no loss, then a minute
         // holding one sample, which was lost, before the probe stopped.
         for i in 0..12 {
@@ -3763,9 +3767,11 @@ mod tests {
         let id = node(&app, "a", true);
         let expires_in = || visible_nodes(&app, false).unwrap()[0]["expires_in"].clone();
         assert_eq!(expires_in(), Value::Null);
-        let today = Local::now().date_naive();
+        let today = crate::clock::today();
         for days in [3, 0, -1] {
-            app.db.set_expiry(id, &(today + chrono::Duration::days(days)).to_string()).unwrap();
+            app.db
+                .set_expiry(id, &today.checked_add(jiff::Span::new().days(days)).unwrap().to_string())
+                .unwrap();
             assert_eq!(expires_in(), json!(days));
         }
     }
@@ -3948,7 +3954,7 @@ mod tests {
         // published state it then narrows or closes.
         app.db.set("public_page", "on").unwrap();
         let hash = sha256("live-token");
-        app.db.create_session(&hash, Utc::now().timestamp() + 3_600).unwrap();
+        app.db.create_session(&hash, crate::clock::stamp() + 3_600).unwrap();
 
         assert_eq!(stream_audience(&app, Some(&hash)), Some(true), "a live session gets the admin frame");
         assert_eq!(stream_audience(&app, None), Some(false), "an anonymous stream gets the public one");
@@ -3961,7 +3967,7 @@ mod tests {
         // The other half. `live_ws` refuses a new anonymous connection from here
         // and `nodes` answers 401, so a stream that continued was the only
         // remaining route, for as long as the tab stayed open.
-        app.db.create_session(&hash, Utc::now().timestamp() + 3_600).unwrap();
+        app.db.create_session(&hash, crate::clock::stamp() + 3_600).unwrap();
         app.db.set("public_page", "off").unwrap();
         assert_eq!(stream_audience(&app, None), None, "closing the status page must end anonymous streams");
         assert_eq!(stream_audience(&app, Some(&hash)), Some(true), "a signed-in operator still gets theirs");
@@ -3973,7 +3979,7 @@ mod tests {
         // A fresh hub publishes nothing; this test starts from the
         // published state it then narrows or closes.
         app.db.set("public_page", "on").unwrap();
-        app.db.create_session(&sha256("live-token"), Utc::now().timestamp() + 3_600).unwrap();
+        app.db.create_session(&sha256("live-token"), crate::clock::stamp() + 3_600).unwrap();
         let signed_in = |site: &str| {
             let mut headers = HeaderMap::new();
             headers.insert(header::COOKIE, format!("{}=live-token", crate::auth::COOKIE).parse().unwrap());
@@ -4003,7 +4009,7 @@ mod tests {
         // A fresh hub publishes nothing; this test starts from the
         // published state it then narrows or closes.
         app.db.set("public_page", "on").unwrap();
-        app.db.create_session(&sha256("live-token"), Utc::now().timestamp() + 3_600).unwrap();
+        app.db.create_session(&sha256("live-token"), crate::clock::stamp() + 3_600).unwrap();
         let mut signed_in = HeaderMap::new();
         signed_in.insert(header::COOKIE, format!("{}=live-token", crate::auth::COOKIE).parse().unwrap());
         let cache = |res: Response| res.headers().get(header::CACHE_CONTROL).cloned();
@@ -4041,7 +4047,7 @@ mod tests {
             .contains_key(header::CONTENT_ENCODING));
 
         // The admin list is never compressed, asked or not.
-        app.db.create_session(&sha256("live-token"), Utc::now().timestamp() + 3_600).unwrap();
+        app.db.create_session(&sha256("live-token"), crate::clock::stamp() + 3_600).unwrap();
         let mut signed_in = ask("gzip");
         signed_in.insert(header::COOKIE, format!("{}=live-token", crate::auth::COOKIE).parse().unwrap());
         assert!(nodes(State(app), signed_in).await.headers().get(header::CONTENT_ENCODING).is_none());
@@ -4082,7 +4088,7 @@ mod tests {
 
         let first: Value = serde_json::from_str(live_snapshot(&app, false).as_str()).unwrap();
         let at = first["at"].as_i64().expect("the frame carries the millisecond it was built");
-        let now = Utc::now().timestamp_millis();
+        let now = crate::clock::millis();
         assert!((now - at).abs() < 5_000, "stamped when it was built, not when it is read");
         assert_eq!(first["nodes"][0]["name"], "open", "and the frame is still the node list");
 
@@ -4106,7 +4112,7 @@ mod tests {
 
         // NTP correcting a fresh boot leaves the cached stamp in the future, which
         // does not constitute a young frame.
-        app.snapshot.lock().unwrap()[0].at = Utc::now().timestamp_millis() + 60_000;
+        app.snapshot.lock().unwrap()[0].at = crate::clock::millis() + 60_000;
         node(&app, "added-after", true);
         assert!(live_snapshot(&app, false).as_str().contains("added-after"));
     }
@@ -4183,7 +4189,7 @@ mod tests {
 
         // An hour later the same key is worthless, which is what makes leaving the
         // window open harmless.
-        app.db.set("register_until", &(Utc::now().timestamp() - 1).to_string()).unwrap();
+        app.db.set("register_until", &(crate::clock::stamp() - 1).to_string()).unwrap();
         assert_eq!(register_left(&app), 0);
         assert_eq!(register(Some(&key), "b").await.status(), StatusCode::FORBIDDEN);
 
@@ -4298,8 +4304,8 @@ mod tests {
     fn a_node_view_carries_traffic_even_while_offline() {
         let app = app();
         let id = node(&app, "n", true);
-        app.db.accumulate(id, "b", (100, 100), Local::now(), None).unwrap();
-        app.db.accumulate(id, "b", (900, 500), Local::now(), None).unwrap();
+        app.db.accumulate(id, "b", (100, 100), crate::clock::now(), None).unwrap();
+        app.db.accumulate(id, "b", (900, 500), crate::clock::now(), None).unwrap();
         app.db.touch_seen(id, 1_700_000_000, &serde_json::Value::Null).unwrap();
 
         let view = &visible_nodes(&app, true).unwrap()[0];
@@ -4311,7 +4317,7 @@ mod tests {
         // from the node row.
         assert_eq!(view["last_seen"], 1_700_000_000);
         let ago = view["last_seen_ago"].as_i64().unwrap();
-        assert!((Utc::now().timestamp() - 1_700_000_000 - ago).abs() <= 1, "counted on the hub's clock");
+        assert!((crate::clock::stamp() - 1_700_000_000 - ago).abs() <= 1, "counted on the hub's clock");
 
         node(&app, "never", true);
         assert_eq!(visible_nodes(&app, true).unwrap()[1]["last_seen_ago"], Value::Null, "never seen");
@@ -4442,7 +4448,7 @@ mod tests {
     async fn a_wrong_registration_key_does_not_lock_the_sign_in_page() {
         let app = std::sync::Arc::new(app());
         app.db.set("register_key", "the-key").unwrap();
-        app.db.set("register_until", &(Utc::now().timestamp() + 60).to_string()).unwrap();
+        app.db.set("register_until", &(crate::clock::stamp() + 60).to_string()).unwrap();
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer wrong".parse().unwrap());
         let peer: std::net::SocketAddr = "198.51.100.7:9000".parse().unwrap();
@@ -4489,7 +4495,7 @@ mod tests {
         // published state it then narrows or closes.
         app.db.set("public_page", "on").unwrap();
         let id = node(&app, "n", true);
-        let now = Utc::now().timestamp();
+        let now = crate::clock::stamp();
         // One sample per day for a month, so a row's presence identifies its
         // window. The minute of slack keeps day seven clear of the 168-hour cutoff:
         // exactly on the boundary, a second elapsing between these inserts and the
@@ -4538,7 +4544,7 @@ mod tests {
     async fn changing_the_password_kills_other_sessions_but_not_the_caller() {
         let app = std::sync::Arc::new(app());
         let stale = random_token();
-        app.db.create_session(&sha256(&stale), Utc::now().timestamp() + 3_600).unwrap();
+        app.db.create_session(&sha256(&stale), crate::clock::stamp() + 3_600).unwrap();
 
         // No password is stored yet, so this is the first one: there is nothing
         // to confirm it against and the change stands on the session alone.
@@ -4619,7 +4625,7 @@ mod tests {
     async fn the_session_list_marks_the_caller_and_hides_expired_rows() {
         let app = std::sync::Arc::new(app());
         let (mine, theirs, stale) = (random_token(), random_token(), random_token());
-        let now = Utc::now().timestamp();
+        let now = crate::clock::stamp();
         app.db.create_session(&sha256(&mine), now + 3_600).unwrap();
         app.db.create_session(&sha256(&theirs), now + 7_200).unwrap();
         app.db.create_session(&sha256(&stale), now - 1).unwrap();
@@ -4650,7 +4656,7 @@ mod tests {
     async fn a_short_password_is_refused_and_changes_nothing() {
         let app = std::sync::Arc::new(app());
         let live = random_token();
-        app.db.create_session(&sha256(&live), Utc::now().timestamp() + 3_600).unwrap();
+        app.db.create_session(&sha256(&live), crate::clock::stamp() + 3_600).unwrap();
 
         let body = Json(json!({"admin_password": "short"}));
         let response =

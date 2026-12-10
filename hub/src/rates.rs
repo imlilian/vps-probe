@@ -23,7 +23,6 @@ use anyhow::{Context, Result};
 use axum::extract::State;
 use axum::http::header;
 use axum::response::{IntoResponse, Response};
-use chrono::Local;
 use serde_json::{json, Map, Value};
 use tracing::{info, warn};
 
@@ -75,7 +74,7 @@ pub async fn public(State(app): State<Shared>) -> Response {
 /// is answered by the date in the stored table, and a second timer would only be
 /// a second thing to keep alive.
 pub async fn refresh_if_due(app: &App) -> Result<()> {
-    let today = Local::now().format("%Y-%m-%d").to_string();
+    let today = crate::clock::today().to_string();
     // The date fetched on, not the date of the rates it returned: the ECB does
     // not publish at weekends or on holidays, so the two differ for days at a
     // time, and comparing the rates' own date would refetch all day long.
@@ -246,7 +245,7 @@ mod tests {
     #[test]
     fn the_day_fetched_is_kept_beside_the_table_not_in_it() {
         let app = app();
-        let today = Local::now().format("%Y-%m-%d").to_string();
+        let today = crate::clock::today().to_string();
         app.db.set(ASKED, &today).unwrap();
         app.db.set(KEY, &json!({"date": "2026-10-28", "usd_per": {"USD": 1.0}}).to_string()).unwrap();
         assert_eq!(app.db.get(ASKED), Some(today));
